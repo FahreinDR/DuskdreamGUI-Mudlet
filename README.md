@@ -7,14 +7,20 @@ It includes the Lich scripts it needs (they're also in the [`lich/`](lich) folde
 
 Inside Mudlet, `gui-help` shows all of this (click a section, or `gui-help <section>`).
 
-*A Genie version is planned as a separate project.*
+![DuskdreamGUI in Mudlet](docs/screenshot.png)
+
+<sub>The Themes button: pick a theme and every panel, window and color follows it.</sub>
+
+<img src="docs/themes.png" alt="Theme selection" width="360">
+
+*Playing in Genie instead? See [DuskdreamGUI for Genie](https://github.com/FahreinDR/DuskdreamGUI-Genie-NoLich) (no Lich needed).*
 
 ---
 
 ## What you get
 
 - **Themed sidebar:** portrait with name, race, guild and circle; vitals; hands and prepared spell; compass with open exits; stance figure; status icons; injury doll (external/internal wounds and scars); current room with players and creatures; active spells; a lag dot that shows reply time.
-- **Windows** (Windows button): ESP with channel tabs and colors, Conversation, Whispers, Arrivals, Deaths, Atmospherics, Lich Scripts, Skills, Inventory, Titles, Highlights. Movable, resizable, dockable.
+- **Windows** (Windows button): ESP with channel tabs and colors, Conversation, Whispers, Arrivals, Deaths, Atmospherics, Lich Scripts, Skills, Inventory, Titles, Highlights. Movable, resizable, dockable. **Right-click a window's title bar to lock it in place** (or unlock it to move it again).
 - **Themes:** every panel, window, icon and highlight color follows the theme you pick.
 - **Highlights** (`hl`): player colors by guild (from Elanthipedia, LOOK and titles), Spouse/Enemy/Friend categories, an Unknown color for players with no known guild, and every metal, wood, fabric, leather, bone, gem and stone colored by type.
 - **Sorted inventory:** `inv` lists your gear head to toe, by slot.
