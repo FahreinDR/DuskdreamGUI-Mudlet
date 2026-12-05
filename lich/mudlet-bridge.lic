@@ -1,0 +1,195 @@
+# mudlet-bridge.lic
+# DragonRealms - Lich to Mudlet data bridge
+# Version 0.8.1
+#
+# 0.8.1
+#   - no_pause_all / no_kill_all: scripts that pause or kill everything
+#     (travel, vault, escort scripts) no longer freeze the Mudlet panels.
+#     The bridge only reads game data and never sends commands.
+#
+# 0.8.0
+#   - Room people: players, NPCs, dead NPCs, group members, and
+#     players sitting / prone (fast status channel).
+#   - Character info from INFO: race, guild, circle, gender, age.
+#   - Inventory channel: worn items and known container contents
+#     with item ids, checked every 0.5s, sent only on change.
+#
+# 0.7.0
+#   - Status is checked every 0.1s (was 0.5s). Skills are checked
+#     once a second and sent as their own message only when they
+#     change. Mudlet merges keys, so both land in DRBridge.
+#
+# 0.6.0
+#   - Adds hands, prepared spell, room exits, injuries,
+#     injury view mode, stance and active spells.
+#   - Change detection now compares the JSON text. Before, it
+#     compared hashes that Lich mutates in place (indicators),
+#     so status changes could wait up to 10 seconds to send.
+
+require 'json'
+
+no_pause_all
+no_kill_all
+
+status_interval = 0.1   # seconds between status checks
+skills_interval = 1.0   # seconds between skill checks
+keepalive = 10          # resend status at least this often
+
+previous_payload = nil
+previous_skills = nil
+previous_error = nil
+last_sent = 0
+last_skills_check = 0
+
+inventory_interval = 0.5
+previous_inventory = nil
+last_inventory_check = 0
+
+obj_data = lambda do |obj|
+  { id: obj.id.to_s, noun: obj.noun.to_s, name: obj.name.to_s }
+end
+
+name_list = lambda do |list|
+  Array(list).map(&:to_s).reject(&:empty?)
+end
+
+# Empty values are sent as "" rather than null: the Mudlet
+# trigger merges keys, and a null key would leave the old
+# value behind.
+hand_name = lambda do |obj|
+  next '' if obj.nil?
+  name = obj.name.to_s.strip
+  next '' if name =~ /\Aempty\z/i
+  name
+end
+
+loop do
+  begin
+    prepared = XMLData.prepared_spell.to_s.strip
+    prepared = '' if prepared =~ /\Anone\z/i
+
+    data = {
+      name: XMLData.name,
+
+      health: XMLData.health,
+      max_health: XMLData.max_health,
+
+      stamina: XMLData.stamina,
+      max_stamina: XMLData.max_stamina,
+
+      concentration: XMLData.concentration,
+      max_concentration: XMLData.max_concentration,
+
+      spirit: XMLData.spirit,
+      max_spirit: XMLData.max_spirit,
+
+      mana: XMLData.mana,
+      max_mana: XMLData.max_mana,
+
+      encumbrance: XMLData.encumbrance_text,
+
+      stealth: DRSkill.getrank("Stealth"),
+      stealth_percent: DRSkill.getpercent("Stealth"),
+      stealth_xp: DRSkill.getxp("Stealth"),
+
+      room_id: XMLData.room_id,
+      room_title: XMLData.room_title,
+      room_exits: XMLData.room_exits.to_a.map { |d| d.to_s.strip.downcase }.uniq,
+
+      roundtime_end: XMLData.roundtime_end.to_f,
+      cast_roundtime_end: XMLData.cast_roundtime_end.to_f,
+      server_time_offset: XMLData.server_time_offset.to_f,
+
+      indicators: XMLData.indicator,
+
+      right_hand: hand_name.call(GameObj.right_hand),
+      left_hand: hand_name.call(GameObj.left_hand),
+      prepared_spell: prepared,
+
+      stance: XMLData.stance_text,
+
+      injuries: XMLData.injuries,
+      injury_mode: XMLData.injury_mode,
+
+      active_spells: DRSpells.active_spells,
+
+      race: DRStats.race.to_s,
+      guild: DRStats.guild.to_s,
+      circle: DRStats.circle.to_i,
+      gender: DRStats.gender.to_s,
+      age: DRStats.age.to_i,
+
+      room_pcs: name_list.call(DRRoom.pcs),
+      room_npcs: name_list.call(DRRoom.npcs),
+      room_dead_npcs: name_list.call(DRRoom.dead_npcs),
+      room_group: name_list.call(DRRoom.group_members),
+      room_pcs_prone: name_list.call(DRRoom.pcs_prone),
+      room_pcs_sitting: name_list.call(DRRoom.pcs_sitting)
+    }
+
+    payload = data.to_json
+    now = Time.now.to_f
+
+    if payload != previous_payload || now - last_sent >= keepalive
+      echo "DRBRIDGE:#{payload}"
+
+      previous_payload = payload
+      last_sent = now
+    end
+
+    if now - last_skills_check >= skills_interval
+      last_skills_check = now
+
+      skills = DRSkill.list.map do |skill|
+        {
+          name: skill.instance_variable_get(:@name),
+          rank: skill.instance_variable_get(:@rank),
+          percent: skill.instance_variable_get(:@percent),
+          xp: skill.instance_variable_get(:@exp),
+          skillset: skill.instance_variable_get(:@skillset)
+        }
+      end
+
+      skills_payload = { skills: skills }.to_json
+
+      if skills_payload != previous_skills
+        echo "DRBRIDGE:#{skills_payload}"
+        previous_skills = skills_payload
+      end
+    end
+
+    if now - last_inventory_check >= inventory_interval
+      last_inventory_check = now
+
+      containers = {}
+      GameObj.containers.each do |id, items|
+        containers[id.to_s] = Array(items).map { |obj| obj_data.call(obj) }
+      end
+
+      inventory_payload = {
+        inventory: {
+          worn: Array(GameObj.inv).map { |obj| obj_data.call(obj) },
+          stow_id: XMLData.stow_container_id.to_s,
+          containers: containers
+        }
+      }.to_json
+
+      if inventory_payload != previous_inventory
+        echo "DRBRIDGE:#{inventory_payload}"
+        previous_inventory = inventory_payload
+      end
+    end
+
+    previous_error = nil
+
+  rescue StandardError => e
+    error_message = "#{e.class}: #{e.message}"
+
+    if error_message != previous_error
+      echo "DRBRIDGE ERROR: #{error_message}"
+      previous_error = error_message
+    end
+  end
+
+  sleep status_interval
+end

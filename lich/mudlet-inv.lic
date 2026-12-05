@@ -1,0 +1,189 @@
+# mudlet-inv.lic
+# DragonRealms - container lookups for the Mudlet Inventory window
+# Version 0.2.0
+#
+# Started by the Mudlet Inventory window when you click a container:
+#
+#   ;mudlet-inv look <key>
+#
+# <key> is the path to the container, outermost first, joined by "/":
+#
+#   #16040634:lootsack            a container with a game id
+#   #16040634:lootsack/2:pouch    the second pouch inside it
+#   #16040634:lootsack/2:pouch/1:bag
+#
+# The result goes back to Mudlet as a DRBRIDGE line:
+#   {"inv_look": {"key", "seq", "status", "items": [{name, noun, ord, container}]}}
+#
+# 0.2.0
+#   - Quiet: the command isn't echoed, and the game's reply (and
+#     its prompt) are kept out of the main window. Other text in
+#     the room still shows.
+#
+# Looks only. Never opens, closes, or moves anything.
+
+require 'json'
+
+no_pause_all
+no_kill_all
+silence_me
+hide_me
+
+container_nouns = %w[
+  backpack haversack lootsack rucksack knapsack pack satchel duffel sack
+  bag pouch lootpouch purse carrier toolbelt belt moneybelt case kit
+  quiver bandolier sheath scabbard bundle box chest coffer basket
+  tube caddy wallet
+]
+
+ordinals = %w[
+  first second third fourth fifth sixth seventh eighth ninth tenth
+  eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth
+  eighteenth nineteenth twentieth
+]
+
+ordinal = lambda { |n| ordinals[n - 1] || n.to_s }
+
+send_result = lambda do |key, status, items = [], command = nil|
+  echo "DRBRIDGE:#{{ inv_look: { key: key, seq: Time.now.to_f, status: status,
+                                 command: command, items: items } }.to_json}"
+end
+
+clean = lambda do |text|
+  text.to_s.gsub(/<[^>]*>/, '').gsub('&gt;', '>').gsub('&lt;', '<')
+      .gsub('&quot;', '"').gsub('&apos;', "'").gsub('&amp;', '&').strip
+end
+
+# Replies to LOOK IN. The first one after the command is ours.
+reply = Regexp.union(
+  /\AYou rummage.*and see /i,
+  /\A(?:In|Inside|On) .* you see /i,
+  /\AThere is nothing in there/i,
+  /\AThat is closed/i,
+  /\AWhile it's closed/i,
+  /tied off/i,
+  /is empty\.\z/i,
+  /\AI could not find/i,
+  /\AWhat were you referring to/i
+)
+
+status_of = lambda do |response|
+  if response.nil? then 'unreadable'
+  elsif response =~ /I could not find|What were you referring to/i then 'not_found'
+  elsif response =~ /tied off/i then 'tied'
+  elsif response =~ /That is closed|While it's closed/i then 'closed'
+  elsif response =~ /There is nothing in there|is empty\./i then 'empty'
+  else 'ok'
+  end
+end
+
+parse_items = lambda do |response|
+  begin
+    match = response.to_s.match(/\bsee\s+(.+?)(?:\.\s*)?$/i)
+    next [] unless match
+    seen = Hash.new(0)
+    DRC.list_to_array(match[1].strip).map do |name|
+      name = name.strip
+      noun = DRC.get_noun(name).to_s.downcase
+      seen[noun] += 1
+      { name: name, noun: noun, ord: seen[noun], container: container_nouns.include?(noun) }
+    end
+  rescue StandardError
+    []
+  end
+end
+
+# ------------------------------------------------------------------
+# Quiet capture: hide our reply and the prompt right after it.
+# ------------------------------------------------------------------
+
+hook_name = 'mudlet_inv_capture'
+waiting = false
+captured = nil
+hide_prompt = false
+
+hook = proc do |server_string|
+  if server_string =~ /<prompt/
+    if hide_prompt
+      hide_prompt = false
+      next nil
+    end
+    next server_string
+  end
+  next server_string unless waiting
+
+  text = clean.call(server_string)
+  if text =~ reply
+    captured = text
+    waiting = false
+    hide_prompt = true
+    nil
+  else
+    server_string
+  end
+end
+
+look = lambda do |command|
+  captured = nil
+  waiting = true
+  put command
+  deadline = Time.now + 4
+  sleep 0.05 while waiting && Time.now < deadline
+  waiting = false
+  captured
+end
+
+# ------------------------------------------------------------------
+
+key = script.vars[2].to_s
+action = script.vars[1].to_s.downcase
+
+unless action == 'look' && !key.empty?
+  echo 'Usage: ;mudlet-inv look <key>'
+  exit
+end
+
+segments = key.split('/')
+root_id, root_noun = segments.first.to_s.sub(/\A#/, '').split(':', 2)
+children = segments.drop(1).map do |segment|
+  ord, noun = segment.split(':', 2)
+  [ord.to_i, noun.to_s]
+end
+
+if root_id.to_s.empty?
+  send_result.call(key, 'bad_key')
+  exit
+end
+
+# Innermost first: "second pouch in #123" / "first bag in second pouch in #123"
+chain = children.reverse.map { |ord, noun| "#{ordinal.call(ord)} #{noun}" }
+
+commands = []
+if chain.empty?
+  commands << "look in ##{root_id}"
+else
+  commands << "look in #{chain.join(' in ')} in ##{root_id}"
+  commands << "look in #{chain.join(' in ')} in my #{root_noun}" unless root_noun.to_s.empty?
+end
+
+DownstreamHook.add(hook_name, hook, persist: false)
+
+begin
+  status = 'unreadable'
+  response = nil
+  used = nil
+
+  commands.each do |command|
+    used = command
+    response = look.call(command)
+    status = status_of.call(response)
+    break unless status == 'not_found'
+  end
+
+  items = status == 'ok' ? parse_items.call(response) : []
+  status = 'empty' if status == 'ok' && items.empty?
+  send_result.call(key, status, items, used)
+ensure
+  sleep 0.3 # let the hidden prompt arrive before the hook goes away
+  DownstreamHook.remove(hook_name)
+end

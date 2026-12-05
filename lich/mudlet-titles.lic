@@ -1,0 +1,350 @@
+# mudlet-titles.lic
+# DragonRealms - title data for the Mudlet Titles window
+# Version 0.3.4
+#
+#   ;mudlet-titles scan          every category and the titles you have in it
+#   ;mudlet-titles find <title>  requirements for one title (TITLE FIND)
+#
+# 0.2.0
+#   - Matches the game's own title responses instead of "the next
+#     prompt", so room chatter during a scan is neither swallowed
+#     nor mistaken for a result. Only title responses are hidden.
+#   - Two commands in flight at a time. If the game refuses a
+#     type-ahead, the unanswered commands are resent and the rest
+#     of the scan runs one command at a time.
+#   - Sends each category as it arrives (progress), then the whole
+#     result. Errors are reported to the window.
+#
+# 0.3.0
+#   - Matches the real header ("The following titles of the X
+#     category are available to you:", blank line, then the list)
+#     by category name. Empty categories send no header; they are
+#     settled when a later category answers.
+#   - silence_me / hide_me: no command echoes in the main window.
+#
+# Never chooses or changes a title itself.
+
+require 'json'
+
+no_pause_all
+no_kill_all
+silence_me   # don't echo this script's commands in the main window
+hide_me      # keep it out of ;list
+
+hook_name = 'mudlet_titles_capture'
+max_in_flight = 2
+response_timeout = 2.5
+
+clean = lambda do |text|
+  text.to_s.gsub(/<[^>]*>/, '').gsub('&gt;', '>').gsub('&lt;', '<')
+      .gsub('&quot;', '"').gsub('&apos;', "'").gsub('&amp;', '&').strip
+end
+
+split_list = lambda do |text|
+  text.to_s.sub(/\s*>\s*\z/, '').sub(/\.\s*\z/, '')
+      .split(',').map(&:strip).map { |t| t.sub(/\Aand\s+/i, '') }
+      .reject(&:empty?)
+end
+
+send_data = lambda do |payload|
+  echo "DRBRIDGE:#{payload.to_json}"
+end
+
+# ---------------------------------------------------------------
+# Response matcher
+#
+# Real game output (Dec 2026):
+#   The following titles of the SpecEdged category are available to you:
+#   <blank line>
+#   Knifer, Butcher, Knivesman, ...
+# A category with no titles answers with only a blank line, so
+# responses are matched by the category NAME in the header. When
+# a later category answers first, the earlier ones had nothing.
+#
+# Each finished response is pushed to `results` as
+#   { kind:, category:, items: }   kind = :list | :none | :typeahead
+# ---------------------------------------------------------------
+
+results = Queue.new
+lock = Mutex.new
+hid_since_prompt = false   # a title reply was hidden since the last prompt
+shown_since_prompt = false # something else was shown since the last prompt
+
+# Scan log: every line the scanner sees and what it did with it.
+log_path = File.join(LICH_DIR, 'logs', 'mudlet-titles.log') rescue 'mudlet-titles.log'
+log_file = (File.open(log_path, 'w') rescue nil)
+log = lambda do |msg|
+  next unless log_file
+  log_file.puts "#{Time.now.strftime('%H:%M:%S.%L')} #{msg}"
+  log_file.flush
+end
+awaiting = nil          # header seen; { category: } waiting for its list
+active = true
+
+title_header = /The following titles of the (.+?) category are available to you:?\s*(.*)\z/i
+cat_header   = /categories are available to you[^:]*:\s*(.*)\z/i
+any_header   = /titles (?:are )?available to you:?\s*(.*)\z/i
+none = /There are no titles|You have no titles|I could not find that category|not a valid category/i
+typeahead = /type ahead|typeahead/i
+
+hook = proc do |server_string|
+  next server_string unless active
+
+  if server_string =~ /<prompt/
+    # Hide the prompt that only follows a hidden title reply.
+    quiet = hid_since_prompt && !shown_since_prompt
+    hid_since_prompt = false
+    shown_since_prompt = false
+    log.call(quiet ? 'PROMPT hidden' : 'PROMPT shown')
+    next(quiet ? nil : server_string)
+  end
+
+  text = clean.call(server_string)
+  hide = false
+
+  lock.synchronize do
+    if awaiting
+      if text.empty?
+        hide = true                       # the blank line after the header
+      else
+        results << { kind: :list, category: awaiting[:category], items: split_list.call(text) }
+        awaiting = nil
+        hide = true
+      end
+    elsif text.empty?
+      # an empty category answers with only a blank line
+      results << { kind: :none, category: nil, items: [], blank: true }
+      hide = true
+    elsif (m = text.match(title_header))
+      category = m[1].strip
+      if m[2].to_s.strip.empty?
+        awaiting = { category: category }
+      else
+        results << { kind: :list, category: category, items: split_list.call(m[2]) }
+      end
+      hide = true
+    elsif (m = text.match(cat_header)) || (m = text.match(any_header))
+      if m[1].to_s.strip.empty?
+        awaiting = { category: nil }
+      else
+        results << { kind: :list, category: nil, items: split_list.call(m[1]) }
+      end
+      hide = true
+    elsif text =~ none
+      results << { kind: :none, category: nil, items: [] }
+      hide = true
+    elsif text =~ typeahead
+      results << { kind: :typeahead, category: nil, items: [] }
+      hide = true
+    end
+  end
+
+  if hide
+    hid_since_prompt = true
+    log.call("HIDE  #{text.inspect}")
+    nil
+  else
+    shown_since_prompt = true unless text.empty?
+    log.call("SHOW  #{text.inspect}")
+    server_string
+  end
+end
+
+# Waits for the next response, or nil after `timeout` seconds.
+next_result = lambda do |timeout = response_timeout|
+  deadline = Time.now + timeout
+  loop do
+    begin
+      return results.pop(true)
+    rescue ThreadError
+      return nil if Time.now > deadline
+      sleep 0.05
+    end
+  end
+end
+
+# Runs commands with up to max_in_flight outstanding. A response
+# naming a category settles that command, and every command sent
+# before it that has not answered had no titles. Yields
+# (command, result) once per command, in order.
+norm = lambda { |text| text.to_s.downcase.gsub(/[^a-z0-9]/, '') }
+cat_key = lambda { |cmd| norm.call(cmd.sub(/\Atitle list /i, '')) }
+
+run_all = lambda do |commands, &block|
+  pending = commands.dup
+  in_flight = []
+  settled = []
+  window = max_in_flight
+  until pending.empty? && in_flight.empty?
+    while in_flight.size < window && !pending.empty?
+      cmd = pending.shift
+      put cmd
+      in_flight << cmd
+      log.call("SEND  #{cmd}")
+    end
+
+    # the last command gets a short wait: an empty category
+    # sends no header at all
+    result = next_result.call(in_flight.size > 1 ? response_timeout : 2.5)
+
+    log.call("RESULT #{result.inspect} in_flight=#{in_flight.inspect}")
+
+    if result.nil?
+      settled << in_flight.first
+      block.call(in_flight.shift, { kind: :none, items: [] })
+      next
+    end
+
+    if result[:kind] == :typeahead
+      sleep 1.5
+      begin
+        loop { results.pop(true) }
+      rescue ThreadError
+        nil
+      end
+      pending = in_flight + pending
+      in_flight = []
+      window = 1
+      next
+    end
+
+    idx = 0
+    if result[:category]
+      # Names are compared by letters and digits only: the list says
+      # "Ranger (Pretend)", the reply says "Ranger -- Pretend".
+      key = norm.call(result[:category])
+      idx = in_flight.index { |c| cat_key.call(c) == key }
+      if idx.nil?
+        # A late list for a category already marked empty: correct it.
+        late = settled.find { |c| cat_key.call(c) == key }
+        if late
+          block.call(late, result)
+        else
+          log.call("UNMATCHED #{result[:category].inspect}")
+        end
+        next
+      end
+    end
+
+    idx.times do
+      settled << in_flight.first
+      block.call(in_flight.shift, { kind: :none, items: [] })
+    end
+    settled << in_flight.first
+    block.call(in_flight.shift, result)
+  end
+end
+
+action = script.vars[1].to_s.downcase
+
+begin
+  DownstreamHook.add(hook_name, hook, persist: false)
+  if action == 'find'
+    title = script.vars[2..].to_a.join(' ').strip
+    # TITLE FIND prints every matching category with a line per title:
+    #   Category 'Professional':
+    #           Appraisal Professional....At least 400 ranks in Appraisal
+    #   ...done.
+    #   16 titles found.
+    #   Roundtime: 5 sec.
+    # Those lines are hidden; the requirement for the clicked title
+    # goes to the window.
+    active = false
+    found_lines = []
+    finished = false
+    category = nil
+    in_find = true
+    find_hook = proc do |s|
+      next s unless in_find
+      t = clean.call(s)
+      if s =~ /<prompt/
+        finished ? (in_find = false; nil) : s
+      elsif (m = t.match(/\ACategory '(.+)':\z/))
+        category = m[1]
+        nil
+      elsif t.include?('....')
+        name, req = t.split(/\.{4,}/, 2)
+        found_lines << { category: category, title: name.to_s.strip, requirement: req.to_s.strip }
+        nil
+      elsif category && !finished && s.gsub(/<[^>]*>/, '') =~ /\A[ \t]+\S/
+        # an indented line continues the previous requirement
+        found_lines.last[:requirement] += "; #{t}" if found_lines.last
+        nil
+      elsif t =~ /\A\.\.\.done\.?\z/ || t =~ /\A\d+ titles? found/i
+        finished = true if t =~ /found/i
+        nil
+      elsif finished && t =~ /\ARoundtime/i
+        nil
+      elsif t.empty? && !finished && category
+        nil
+      else
+        s
+      end
+    end
+    DownstreamHook.add('mudlet_titles_find', find_hook, persist: false)
+    put "title find #{title}"
+    deadline = Time.now + 10
+    sleep 0.1 until finished || Time.now > deadline
+    sleep 0.3
+    DownstreamHook.remove('mudlet_titles_find')
+
+    exact = found_lines.select { |f| f[:title].casecmp?(title) }
+    shown = (exact.empty? ? found_lines : exact).first(12).map do |f|
+      f[:category] ? "#{f[:category]}: #{f[:requirement]}" : "#{f[:title]}: #{f[:requirement]}"
+    end
+    shown = ['No requirements found.'] if shown.empty?
+    send_data.call(title_find: { seq: Time.now.to_f, title: title, lines: shown })
+  else
+    run_id = Time.now.to_f
+    categories = []
+
+    run_all.call(['title list']) do |_cmd, result|
+      categories = result[:items] if result[:kind] == :list
+    end
+
+    if categories.empty?
+      send_data.call(titles: { seq: run_id, categories: [], pretend: [],
+                               error: 'Could not read the category list (TITLE LIST).' })
+      exit
+    end
+
+    send_data.call(titles_progress: { run: run_id, total: categories.size, done: 0 })
+
+    found = {}
+    done = 0
+    commands = categories.map { |c| "title list #{c}" }
+
+    run_all.call(commands) do |cmd, result|
+      category = cmd.sub(/\Atitle list /, '')
+      again = found.key?(category)
+      found[category] = result[:kind] == :list ? result[:items] : []
+      done += 1 unless again
+      send_data.call(titles_progress: {
+        run: run_id, total: categories.size, done: done,
+        category: { name: category, titles: found[category], status: result[:kind].to_s }
+      })
+    end
+
+    # The pretend-guild titles are their own category, e.g.
+    # "Ranger (Pretend)". They go to the window's Pretend section
+    # (TITLE PRETEND CHOOSE), not the regular list.
+    pretend_cat = categories.find { |c| c =~ /pretend/i }
+    regular = categories.reject { |c| c == pretend_cat }
+
+    send_data.call(titles: {
+      seq: run_id,
+      categories: regular.map { |c| { name: c, titles: found[c] || [] } },
+      pretend: pretend_cat ? (found[pretend_cat] || []) : [],
+      pretend_name: pretend_cat
+    })
+  end
+rescue StandardError, ScriptError => e
+  send_data.call(titles: { seq: Time.now.to_f, categories: [], pretend: [],
+                           error: "#{e.class}: #{e.message}" })
+  echo "mudlet-titles error: #{e.class}: #{e.message}"
+  echo "mudlet-titles error at: #{Array(e.backtrace).first}"
+ensure
+  active = false
+  DownstreamHook.remove(hook_name)
+  log_file&.close
+end
